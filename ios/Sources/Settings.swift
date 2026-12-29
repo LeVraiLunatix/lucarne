@@ -7,7 +7,8 @@ struct Settings: Codable, Equatable {
     var resolution = "1080p"
     var fps = 30
     var quality = "high"
-    var stabilization = "standard"
+    // Off by default: stabilisation holds pictures back, which adds delay.
+    var stabilization = "off"
     var rotation = 0
     var focusMode = "auto"
     var focus = 0.5
@@ -62,13 +63,13 @@ struct Settings: Codable, Equatable {
     }
 
     static func load() -> Settings {
-        guard let data = UserDefaults.standard.data(forKey: "settings"),
+        guard let data = UserDefaults.standard.data(forKey: "settings2"),
               let saved = try? JSONDecoder().decode(Settings.self, from: data)
         else { return Settings() }
         return saved
     }
 
     func save() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "settings")
+        UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "settings2")
     }
 }

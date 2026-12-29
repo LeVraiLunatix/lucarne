@@ -109,6 +109,7 @@ struct HomeView: View {
 struct LiveView: View {
     @Bindable var model: Model
     @State private var showSettings = false
+    @State private var pinchStart: Double?
 
     var body: some View {
         ZStack {
@@ -116,6 +117,13 @@ struct LiveView: View {
             Preview(camera: model.camera, lens: model.settings.lens)
                 .ignoresSafeArea()
                 .accessibilityLabel("Aperçu de la caméra")
+                .gesture(MagnifyGesture()
+                    .onChanged { pinch in
+                        let start = pinchStart ?? model.settings.zoom
+                        pinchStart = start
+                        model.settings.zoom = min(max(start * pinch.magnification, 1), 10)
+                    }
+                    .onEnded { _ in pinchStart = nil })
             if model.settings.grid { Grid3x3().ignoresSafeArea() }
 
             VStack(spacing: 12) {
@@ -202,17 +210,21 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("Vidéo") {
+                    // Only what this lens can do.
+                    let modes = Camera.modes(for: model.settings.lens)
                     Picker("Résolution", selection: $model.settings.resolution) {
-                        Text("720p").tag("720p")
-                        Text("1080p").tag("1080p")
+                        ForEach(["720p", "1080p", "4k"].filter { modes[$0] != nil }, id: \.self) {
+                            Text($0 == "4k" ? "4K" : $0).tag($0)
+                        }
                     }
                     Picker("Images par seconde", selection: $model.settings.fps) {
-                        ForEach([24, 30, 60], id: \.self) { Text("\($0)").tag($0) }
+                        ForEach(modes[model.settings.resolution] ?? [24, 30, 60], id: \.self) { Text("\($0)").tag($0) }
                     }
                     Picker("Qualité", selection: $model.settings.quality) {
                         Text("Éco").tag("eco")
                         Text("Moyenne").tag("medium")
                         Text("Élevée").tag("high")
+                        Text("Maximale").tag("max")
                     }
                     Picker("Rotation", selection: $model.settings.rotation) {
                         ForEach([0, 90, 180, 270], id: \.self) { Text("\($0)°").tag($0) }
@@ -229,7 +241,7 @@ struct SettingsView: View {
                     Picker("Stabilisation", selection: $model.settings.stabilization) {
                         Text("Désactivée").tag("off")
                         Text("Standard").tag("standard")
-                        Text("Cinéma").tag("cinema")
+                        Text("Cinéma (ajoute du retard)").tag("cinema")
                     }
                     Picker("Mise au point", selection: $model.settings.focusMode) {
                         Text("Auto").tag("auto")

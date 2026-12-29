@@ -1,27 +1,42 @@
 //! The "Lucarne" camera other apps see: creates it, and feeds `lucarne_vcam.dll` over loopback.
-use std::io::Write;
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use lucarne_vcam::{CLSID_TEXT, FEED_PORT, HEIGHT, WIDTH, black};
-use openh264::formats::YUVSource;
+use lucarne_vcam::{CLSID_TEXT, FEED_PORT, HEIGHT, SIZES, WIDTH, black};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{HSTRING, w};
 
-/// The latest picture, numbered, handed to whoever reads the camera.
+use crate::decoder::Picture;
+
+/// The latest picture, numbered, handed to whoever reads the camera. None means black.
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<(u64, Arc<Vec<u8>>)>,
+    latest: Mutex<(u64, Option<Arc<Picture>>)>,
     changed: Condvar,
-    readers: AtomicUsize,
 }
 
 #[derive(Clone, Default)]
 pub struct Feed(Arc<Shared>);
+
+/// The size this reader wants. A camera library from before sizes existed says nothing.
+fn wanted_size(stream: &mut TcpStream) -> (usize, usize) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut hello = [0; 8];
+    if stream.read_exact(&mut hello).is_err() {
+        return (WIDTH, HEIGHT);
+    }
+    let [a, b, c, d, e, f, g, h] = hello;
+    let size = (
+        u32::from_le_bytes([a, b, c, d]) as usize,
+        u32::from_le_bytes([e, f, g, h]) as usize,
+    );
+    // Any program on this PC can connect: only the sizes we offer.
+    if SIZES.contains(&size) { size } else { (WIDTH, HEIGHT) }
+}
 
 impl Feed {
     pub fn serve(&self, listener: TcpListener) {
@@ -32,7 +47,7 @@ impl Feed {
                 thread::spawn(move || {
                     let mut stream = stream;
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    feed.readers.fetch_add(1, Ordering::SeqCst);
+                    let (width, height) = wanted_size(&mut stream);
                     let mut seen = 0;
                     loop {
                         let picture = {
@@ -47,74 +62,72 @@ impl Feed {
                             seen = latest.0;
                             latest.1.clone()
                         };
-                        let picture = if picture.is_empty() {
-                            Arc::new(black())
-                        } else {
-                            picture
+                        // Scaled here, so that a slow reader never holds back the decoder.
+                        let bytes = match &picture {
+                            Some(picture) => fit(picture, width, height),
+                            None => black(width, height),
                         };
-                        if stream.write_all(&picture).is_err() {
+                        if stream.write_all(&bytes).is_err() {
                             break;
                         }
                     }
-                    feed.readers.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
     }
 
-    fn publish(&self, picture: Vec<u8>) {
+    fn publish(&self, picture: Option<Arc<Picture>>) {
         let mut latest = self.0.latest.lock().unwrap();
-        *latest = (latest.0 + 1, Arc::new(picture));
+        *latest = (latest.0 + 1, picture);
         self.0.changed.notify_all();
     }
 
-    /// Costs nothing while no app is reading the camera.
-    pub fn push(&self, picture: &impl YUVSource) {
-        if self.0.readers.load(Ordering::SeqCst) > 0 {
-            self.publish(to_nv12(picture));
-        }
+    pub fn push(&self, picture: Arc<Picture>) {
+        self.publish(Some(picture));
     }
 
     /// The iPhone left: do not freeze on its last picture.
     pub fn clear(&self) {
-        self.publish(black());
+        self.publish(None);
     }
 }
 
-/// Fits the picture into the camera's fixed 1920x1080 NV12, with black bars if needed.
-fn to_nv12(source: &impl YUVSource) -> Vec<u8> {
-    let (width, height) = source.dimensions();
-    let (y_stride, u_stride, v_stride) = source.strides();
-    let (y, u, v) = (source.y(), source.u(), source.v());
-    let mut out = black();
-
+/// Fits the picture into a `width` x `height` NV12 frame, with black bars if needed.
+fn fit(source: &Picture, width: usize, height: usize) -> Vec<u8> {
+    let mut out = black(width, height);
     // Even sizes and positions: colour is stored once for each 2x2 block.
-    let scale = (WIDTH as f64 / width as f64).min(HEIGHT as f64 / height as f64);
-    let fit = |size: usize, max: usize| ((size as f64 * scale).round() as usize).min(max) & !1;
-    let (to_width, to_height) = (fit(width, WIDTH), fit(height, HEIGHT));
-    let (left, top) = (
-        ((WIDTH - to_width) / 2) & !1,
-        ((HEIGHT - to_height) / 2) & !1,
-    );
+    let scale = (width as f64 / source.width as f64).min(height as f64 / source.height as f64);
+    let size = |from: usize, max: usize| ((from as f64 * scale).round() as usize).min(max) & !1;
+    let (to_width, to_height) = (size(source.width, width), size(source.height, height));
+    let (left, top) = (((width - to_width) / 2) & !1, ((height - to_height) / 2) & !1);
 
-    // shortcut: nearest-neighbour scaling; filter it if 720p looks too blocky.
-    let columns: Vec<usize> = (0..to_width).map(|x| x * width / to_width).collect();
-    let (luma, chroma) = out.split_at_mut(WIDTH * HEIGHT);
+    let (from_luma, from_chroma) = source.data.split_at(source.stride * source.rows);
+    let (luma, chroma) = out.split_at_mut(width * height);
+    let same_width = to_width == source.width;
+    // shortcut: nearest-neighbour scaling; filter it if the reduced sizes look too blocky.
+    let columns: Vec<usize> = (0..to_width).map(|x| x * source.width / to_width).collect();
     for row in 0..to_height {
-        let from = &y[row * height / to_height * y_stride..];
-        let line = &mut luma[(top + row) * WIDTH + left..][..to_width];
-        for (pixel, &column) in line.iter_mut().zip(&columns) {
-            *pixel = from[column];
+        let from = &from_luma[row * source.height / to_height * source.stride..];
+        let line = &mut luma[(top + row) * width + left..][..to_width];
+        if same_width {
+            line.copy_from_slice(&from[..to_width]);
+        } else {
+            for (pixel, &column) in line.iter_mut().zip(&columns) {
+                *pixel = from[column];
+            }
         }
     }
     for row in 0..to_height / 2 {
-        let from_row = row * (height / 2) / (to_height / 2);
-        let (from_u, from_v) = (&u[from_row * u_stride..], &v[from_row * v_stride..]);
-        let line = &mut chroma[(top / 2 + row) * WIDTH + left..][..to_width];
-        for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let column = x * (width / 2) / (to_width / 2);
-            pair[0] = from_u[column];
-            pair[1] = from_v[column];
+        let from_row = row * (source.height / 2) / (to_height / 2);
+        let from = &from_chroma[from_row * source.stride..];
+        let line = &mut chroma[(top / 2 + row) * width + left..][..to_width];
+        if same_width {
+            line.copy_from_slice(&from[..to_width]);
+        } else {
+            for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let column = x * (source.width / 2) / (to_width / 2) * 2;
+                pair.copy_from_slice(&from[column..column + 2]);
+            }
         }
     }
     out
@@ -163,18 +176,22 @@ pub fn start(feed: &Feed, report: impl FnOnce(Result<(), String>) + Send + 'stat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openh264::formats::YUVBuffer;
+
+    fn grey(width: usize, height: usize, rows: usize) -> Picture {
+        let data = vec![100; width * rows * 3 / 2];
+        Picture { width, height, stride: width, rows, data }
+    }
 
     #[test]
-    fn small_and_portrait_pictures_fit_in_the_camera() {
-        // Uniform grey, 16:9 and smaller: fills the whole frame.
-        let size = 1280 * 720 * 3 / 2;
-        let out = to_nv12(&YUVBuffer::from_vec(vec![100; size], 1280, 720));
-        assert_eq!(out.len(), WIDTH * HEIGHT * 3 / 2);
-        assert!(out.iter().all(|&byte| byte == 100));
-
+    fn small_large_and_portrait_pictures_fit_in_the_camera() {
+        // 16:9, smaller, larger or with the decoder's padding lines: fills the whole frame.
+        for source in [grey(1280, 720, 720), grey(1920, 1080, 1088), grey(3840, 2160, 2160)] {
+            let out = fit(&source, WIDTH, HEIGHT);
+            assert_eq!(out.len(), WIDTH * HEIGHT * 3 / 2);
+            assert!(out.iter().all(|&byte| byte == 100));
+        }
         // Portrait: black bars left and right, picture in the middle.
-        let out = to_nv12(&YUVBuffer::from_vec(vec![100; size], 720, 1280));
+        let out = fit(&grey(720, 1280, 1280), WIDTH, HEIGHT);
         let middle_row = &out[HEIGHT / 2 * WIDTH..][..WIDTH];
         assert_eq!(
             (middle_row[0], middle_row[WIDTH / 2], middle_row[WIDTH - 1]),

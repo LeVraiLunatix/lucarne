@@ -30,7 +30,8 @@ final class Model {
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
-        camera.canSend = { [link = self.link] in !link.congested }
+        // About 70 ms of pictures may be on their way.
+        camera.canSend = { [link = self.link] fps in !link.congested(window: max(3, fps / 15)) }
         camera.onFrame = { [link = self.link] in link.send(video: $0) }
         link.onEvent = { [weak self] in self?.handle($0) }
         // Ask now: a permission prompt during a connection would stall it.
@@ -160,6 +161,7 @@ final class Model {
             "caps": [
                 "lenses": Camera.lenses,
                 "zoomMax": 10,
+                "modes": Camera.modes(for: settings.lens),
                 "torch": settings.lens != "front" && Camera.device(for: settings.lens)?.hasTorch == true,
             ],
             "hot": hot,

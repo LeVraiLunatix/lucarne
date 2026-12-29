@@ -5,11 +5,10 @@ use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::camera::Feed;
-use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
+use crate::decoder::{Decoder, Picture};
 use serde_json::{Value, json};
 
 pub const PC_PORT: u16 = 47800;
@@ -29,7 +28,10 @@ pub struct Frame {
 #[derive(Default)]
 pub struct Session {
     pub via: Option<&'static str>,
-    pub frame: Option<Frame>,
+    /// The newest picture, until the window takes it.
+    pub picture: Option<Arc<Picture>>,
+    /// Width, height and pictures per second actually received.
+    pub received: (usize, usize, u32),
     pub state: Value,
     out: Option<TcpStream>,
 }
@@ -40,6 +42,30 @@ pub struct Link {
     /// Pictures for the virtual camera.
     pub camera: Feed,
     wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The picture in RGBA for the window, reduced to 1920 wide at most.
+pub fn preview(picture: &Picture) -> Frame {
+    let step = picture.width.div_ceil(1920).max(1);
+    let (width, height) = (picture.width / step, picture.height / step);
+    let (luma, chroma) = picture.data.split_at(picture.stride * picture.rows);
+    let mut rgba = vec![255; width * height * 4];
+    for (row, line) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let y = &luma[row * step * picture.stride..];
+        let uv = &chroma[row * step / 2 * picture.stride..];
+        for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let column = x * step;
+            // BT.709, limited range, as the iPhone records.
+            let y = (y[column] as i32 - 16) * 298 + 128;
+            let u = uv[column & !1] as i32 - 128;
+            let v = uv[(column & !1) + 1] as i32 - 128;
+            let byte = |value: i32| (value >> 8).clamp(0, 255) as u8;
+            pixel[0] = byte(y + 459 * v);
+            pixel[1] = byte(y - 55 * u - 136 * v);
+            pixel[2] = byte(y + 541 * u);
+        }
+    }
+    Frame { width, height, rgba }
 }
 
 pub fn write_msg(to: &mut impl Write, kind: u8, data: &[u8]) -> io::Result<()> {
@@ -182,26 +208,23 @@ impl Link {
     }
 
     fn receive(&self, mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
-        // shortcut: software decoding, enough up to 1080p; use Media Foundation for 4K.
         let mut decoder = Decoder::new()?;
+        let (mut since, mut count) = (Instant::now(), 0);
         loop {
             let (kind, data) = read_msg(&mut stream, MAX_MESSAGE)?;
             match kind {
-                VIDEO => match decoder.decode(&data) {
-                    Ok(Some(picture)) => {
-                        let (width, height) = picture.dimensions();
-                        let mut rgba = vec![0; width * height * 4];
-                        picture.write_rgba8(&mut rgba);
-                        self.camera.push(&picture);
-                        self.session.lock().unwrap().frame = Some(Frame {
-                            width,
-                            height,
-                            rgba,
-                        });
+                VIDEO => {
+                    match decoder.decode(&data) {
+                        Ok(Some(picture)) => {
+                            count += 1;
+                            self.show(Arc::new(picture));
+                        }
+                        Ok(None) => {}
+                        Err(_) => self.send(&json!({"t": "keyframe"})),
                     }
-                    Ok(None) => {}
-                    Err(_) => self.send(&json!({"t": "keyframe"})),
-                },
+                    // The iPhone skips pictures while too many are waiting for this.
+                    self.send(&json!({"t": "ack"}));
+                }
                 JSON => {
                     let message: Value = serde_json::from_slice(&data)?;
                     if message["t"] == "state" {
@@ -210,8 +233,20 @@ impl Link {
                 }
                 _ => {}
             }
+            if since.elapsed() >= Duration::from_secs(1) {
+                let rate = (count as f64 / since.elapsed().as_secs_f64()).round() as u32;
+                self.session.lock().unwrap().received.2 = rate;
+                (since, count) = (Instant::now(), 0);
+            }
             (self.wake)();
         }
+    }
+
+    fn show(&self, picture: Arc<Picture>) {
+        self.camera.push(picture.clone());
+        let mut session = self.session.lock().unwrap();
+        (session.received.0, session.received.1) = (picture.width, picture.height);
+        session.picture = Some(picture);
     }
 }
 
@@ -322,7 +357,7 @@ mod tests {
         write_msg(&mut phone, VIDEO, &picture).unwrap();
 
         let start = Instant::now();
-        while link.session.lock().unwrap().frame.is_none() {
+        while link.session.lock().unwrap().picture.is_none() {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "no picture decoded"
@@ -331,10 +366,14 @@ mod tests {
         }
         {
             let session = link.session.lock().unwrap();
-            let frame = session.frame.as_ref().unwrap();
+            let frame = preview(session.picture.as_ref().unwrap());
             assert_eq!((frame.width, frame.height), (1920, 1080));
             assert_eq!(session.state["settings"]["zoom"], 2.0);
         }
+
+        // The picture is acknowledged.
+        let (_, data) = read_msg(&mut phone, MAX_HELLO).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["t"], "ack");
 
         link.send(&json!({"t": "set", "key": "zoom", "value": 3.0}));
         let (_, data) = read_msg(&mut phone, MAX_HELLO).unwrap();

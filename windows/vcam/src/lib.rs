@@ -1,7 +1,7 @@
 //! Media source of the "Lucarne" camera. Windows' Frame Server loads this DLL and asks it
 //! for pictures; it gets them from the running app over loopback.
 //!
-//! Only the app's own picture format: NV12, 1920x1080, 30 per second.
+//! Pictures are NV12, in the sizes and rates of `SIZES` and `RATES`.
 #![allow(non_snake_case)]
 
 mod source;
@@ -24,16 +24,17 @@ use windows_core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Re
 pub const CLSID: GUID = GUID::from_u128(0x7b1c5a0e_3f24_4d8b_9a61_2e0c9d4f7a13);
 pub const CLSID_TEXT: &str = "{7B1C5A0E-3F24-4D8B-9A61-2E0C9D4F7A13}";
 /// The app serves raw pictures here, on loopback only.
-pub const FEED_PORT: u16 = 47802;
+pub const FEED_PORT: u16 = if cfg!(test) { 47812 } else { 47802 };
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
-pub const FPS: u32 = 30;
-pub const FRAME_SIZE: usize = WIDTH * HEIGHT * 3 / 2;
+/// What apps may ask of the camera. The first size and rate are the default.
+pub const SIZES: [(usize, usize); 2] = [(WIDTH, HEIGHT), (3840, 2160)];
+pub const RATES: [u32; 3] = [30, 60, 120];
 
 /// A black NV12 picture.
-pub fn black() -> Vec<u8> {
-    let mut frame = vec![128; FRAME_SIZE];
-    frame[..WIDTH * HEIGHT].fill(16);
+pub fn black(width: usize, height: usize) -> Vec<u8> {
+    let mut frame = vec![128; width * height * 3 / 2];
+    frame[..width * height].fill(16);
     frame
 }
 
@@ -135,7 +136,7 @@ pub extern "system" fn DllUnregisterServer() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -147,13 +148,19 @@ mod tests {
     fn pictures_from_the_app_reach_a_reader() {
         // Stands in for the app: serves a recognisable picture.
         let listener =
-            TcpListener::bind(("127.0.0.1", FEED_PORT)).expect("close Lucarne before testing");
+            TcpListener::bind(("127.0.0.1", FEED_PORT)).expect("test port busy");
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let picture = vec![77u8; FRAME_SIZE];
-                while stream.write_all(&picture).is_ok() {
-                    thread::sleep(Duration::from_millis(33));
-                }
+                thread::spawn(move || {
+                    let mut hello = [0; 8];
+                    stream.read_exact(&mut hello).unwrap();
+                    let width = u32::from_le_bytes(hello[..4].try_into().unwrap()) as usize;
+                    let height = u32::from_le_bytes(hello[4..].try_into().unwrap()) as usize;
+                    let picture = vec![77u8; width * height * 3 / 2];
+                    while stream.write_all(&picture).is_ok() {
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                });
             }
         });
 
@@ -177,7 +184,7 @@ mod tests {
                 let buffer = sample.ConvertToContiguousBuffer().unwrap();
                 let (mut data, mut length) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut data, None, Some(&mut length)).unwrap();
-                assert_eq!(length as usize, FRAME_SIZE);
+                assert_eq!(length as usize, WIDTH * HEIGHT * 3 / 2);
                 let first = *data;
                 buffer.Unlock().unwrap();
                 if first == 77 {
@@ -206,7 +213,38 @@ mod tests {
                 "{second:?}"
             );
             println!("{pictures} pictures, 30 in {second:?}");
+            activate.ShutdownObject().unwrap();
 
+            // An app that asks for 4K at 60 gets it.
+            let activate = activator().unwrap();
+            let source: IMFMediaSource = activate.ActivateObject().unwrap();
+            let reader = MFCreateSourceReaderFromMediaSource(&source, None).unwrap();
+            let wanted = (0..)
+                .map_while(|i| reader.GetNativeMediaType(stream, i).ok())
+                .find(|kind| {
+                    kind.GetUINT64(&MF_MT_FRAME_SIZE).unwrap() == 3840 << 32 | 2160
+                        && kind.GetUINT64(&MF_MT_FRAME_RATE).unwrap() == 60 << 32 | 1
+                })
+                .expect("4K60 not offered");
+            reader.SetCurrentMediaType(stream, None, &wanted).unwrap();
+            let start = Instant::now();
+            loop {
+                let (mut flags, mut sample) = (0, None);
+                reader
+                    .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))
+                    .unwrap();
+                let Some(sample) = sample else { continue };
+                let buffer = sample.ConvertToContiguousBuffer().unwrap();
+                let (mut data, mut length) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut length)).unwrap();
+                assert_eq!(length as usize, 3840 * 2160 * 3 / 2);
+                let first = *data;
+                buffer.Unlock().unwrap();
+                if first == 77 {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "only black pictures");
+            }
             activate.ShutdownObject().unwrap();
         }
     }

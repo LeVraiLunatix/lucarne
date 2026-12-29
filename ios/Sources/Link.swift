@@ -20,15 +20,27 @@ final class Link {
     private var connection: NWConnection?
     private var via = ""
     private var accepted = false
-    private let pending = OSAllocatedUnfairLock(initialState: 0)
+    private struct Flight {
+        var queued = 0
+        var sent = 0
+        var acked = 0
+    }
 
-    /// The network is late: skip frames before encoding them.
-    var congested: Bool { pending.withLock { $0 > 4 } }
+    private let flight = OSAllocatedUnfairLock(initialState: Flight())
+
+    /// The PC is late: skip pictures before encoding them, so the delay cannot pile up.
+    /// An older PC app never acknowledges: then only our own queue counts.
+    func congested(window: Int) -> Bool {
+        flight.withLock { $0.queued > 2 || ($0.acked > 0 && $0.sent - $0.acked >= window) }
+    }
 
     func listenUSB() {
         queue.async {
             guard self.listener == nil else { return }
-            let parameters = NWParameters.tcp
+            let tcp = NWProtocolTCP.Options()
+            // Otherwise the end of each picture waits for the PC to answer.
+            tcp.noDelay = true
+            let parameters = NWParameters(tls: nil, tcp: tcp)
             // usbmux connections arrive on loopback; nobody on the network can reach this port.
             parameters.requiredInterfaceType = .loopback
             parameters.allowLocalEndpointReuse = true
@@ -73,7 +85,11 @@ final class Link {
     }
 
     func send(video: Data) {
-        queue.async { if self.accepted { self.write(1, video) } }
+        queue.async {
+            guard self.accepted else { return }
+            self.flight.withLock { $0.sent += 1 }
+            self.write(1, video)
+        }
     }
 
     private func write(_ kind: UInt8, _ data: Data) {
@@ -81,9 +97,9 @@ final class Link {
         var message = Data([kind])
         withUnsafeBytes(of: UInt32(data.count).bigEndian) { message.append(contentsOf: $0) }
         message.append(data)
-        pending.withLock { $0 += 1 }
-        connection.send(content: message, completion: .contentProcessed { [pending] _ in
-            pending.withLock { $0 -= 1 }
+        flight.withLock { $0.queued += 1 }
+        connection.send(content: message, completion: .contentProcessed { [flight] _ in
+            flight.withLock { $0.queued -= 1 }
         })
     }
 
@@ -91,6 +107,7 @@ final class Link {
         connection = new
         self.via = via
         accepted = false
+        flight.withLock { $0.sent = 0; $0.acked = 0 }
         new.stateUpdateHandler = { [weak self, weak new] state in
             guard let self, let new else { return }
             switch state {
@@ -119,7 +136,9 @@ final class Link {
             self?.receive(from, length) { body in
                 guard let self else { return }
                 if let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                    if message["t"] as? String == "ok" {
+                    if message["t"] as? String == "ack" {
+                        self.flight.withLock { $0.acked += 1 }
+                    } else if message["t"] as? String == "ok" {
                         self.accepted = true
                         self.emit(.ready(via: self.via))
                     } else {

@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lucarne::camera;
-use lucarne::net::{Link, PC_PORT, local_ip, new_code};
+use lucarne::net::{Link, PC_PORT, local_ip, new_code, preview};
 use serde_json::{Value, json};
 
 const YELLOW: Color32 = Color32::from_rgb(0xff, 0xd2, 0x3f);
@@ -33,6 +36,15 @@ struct App {
     /// None while Windows creates the virtual camera, then why it is not there, if it is not.
     camera: Arc<Mutex<Option<Result<(), String>>>>,
     picture: Option<egui::TextureHandle>,
+    /// Settings changed here, shown over the iPhone's until it has caught up.
+    edits: HashMap<String, Edit>,
+}
+
+struct Edit {
+    value: Value,
+    changed: Instant,
+    sent: Option<Instant>,
+    waiting: bool,
 }
 
 impl App {
@@ -73,7 +85,31 @@ impl App {
             error,
             camera,
             picture: None,
+            edits: HashMap::new(),
         }
+    }
+
+    fn edit(&mut self, key: &str, value: Value) {
+        let sent = self.edits.get(key).and_then(|e| e.sent);
+        let edit = Edit { value, changed: Instant::now(), sent, waiting: true };
+        self.edits.insert(key.into(), edit);
+    }
+
+    /// Sends the changes, one per setting every 40 ms at most: dragging must not flood the iPhone.
+    fn flush(&mut self, ctx: &egui::Context) {
+        const PAUSE: Duration = Duration::from_millis(40);
+        for (key, edit) in &mut self.edits {
+            if !edit.waiting {
+                continue;
+            }
+            if edit.sent.is_none_or(|sent| sent.elapsed() >= PAUSE) {
+                self.link.send(&json!({"t": "set", "key": key, "value": edit.value}));
+                (edit.waiting, edit.sent) = (false, Some(Instant::now()));
+            } else {
+                ctx.request_repaint_after(PAUSE);
+            }
+        }
+        self.edits.retain(|_, e| e.waiting || e.changed.elapsed() < Duration::from_secs(1));
     }
 
     fn camera_status(&self, ui: &mut egui::Ui) {
@@ -124,6 +160,10 @@ impl App {
         if state["hot"] == true {
             ui.colored_label(Color32::LIGHT_RED, "L'iPhone chauffe : baisse la qualité.");
         }
+        let (width, height, rate) = self.link.session.lock().unwrap().received;
+        if width > 0 {
+            ui.label(format!("Reçu : {width}×{height} à {rate} images/s"));
+        }
         self.camera_status(ui);
         if ui.button("Arrêter").clicked() {
             self.link.send(&json!({"t": "stop"}));
@@ -139,9 +179,8 @@ impl App {
             ui.label("Les réglages à distance sont désactivés sur l'iPhone.");
             return;
         }
-        let link = &self.link;
-        let set =
-            |key: &str, value: &Value| link.send(&json!({"t": "set", "key": key, "value": value}));
+        let changes = RefCell::new(Vec::new());
+        let set = |key: &str, value: &Value| changes.borrow_mut().push((key.to_string(), value.clone()));
 
         ui.strong("Objectif");
         ui.horizontal_wrapped(|ui| {
@@ -168,22 +207,24 @@ impl App {
         slider(ui, settings, &set, "zoom", "Zoom", 1.0..=zoom_max);
 
         ui.separator();
-        choice(
-            ui,
-            settings,
-            &set,
-            "resolution",
-            "Résolution",
-            &[(json!("720p"), "720p"), (json!("1080p"), "1080p")],
-        );
-        choice(
-            ui,
-            settings,
-            &set,
-            "fps",
-            "Images par seconde",
-            &[(json!(24), "24"), (json!(30), "30"), (json!(60), "60")],
-        );
+        // What this lens can really do; an older iPhone app does not say.
+        let modes = &caps["modes"];
+        let resolutions: Vec<(Value, &str)> = [("720p", "720p"), ("1080p", "1080p"), ("4k", "4K")]
+            .into_iter()
+            .filter(|(key, _)| modes.get(key).is_some() || (modes.is_null() && *key != "4k"))
+            .map(|(key, label)| (json!(key), label))
+            .collect();
+        choice(ui, settings, &set, "resolution", "Résolution", &resolutions);
+        let rates = settings["resolution"].as_str().and_then(|r| modes[r].as_array());
+        let rates: Vec<(Value, &str)> = [(24, "24"), (30, "30"), (60, "60"), (120, "120")]
+            .into_iter()
+            .filter(|(rate, _)| match rates {
+                Some(rates) => rates.contains(&json!(rate)),
+                None => *rate <= 60,
+            })
+            .map(|(rate, label)| (json!(rate), label))
+            .collect();
+        choice(ui, settings, &set, "fps", "Images par seconde", &rates);
         choice(
             ui,
             settings,
@@ -194,6 +235,7 @@ impl App {
                 (json!("eco"), "Éco"),
                 (json!("medium"), "Moyenne"),
                 (json!("high"), "Élevée"),
+                (json!("max"), "Maximale"),
             ],
         );
         choice(
@@ -205,7 +247,7 @@ impl App {
             &[
                 (json!("off"), "Désactivée"),
                 (json!("standard"), "Standard"),
-                (json!("cinema"), "Cinéma"),
+                (json!("cinema"), "Cinéma (ajoute du retard)"),
             ],
         );
         choice(
@@ -275,16 +317,23 @@ impl App {
             "Noircir l'écran de l'iPhone",
         );
         ui.add_space(8.0);
-        if ui.button("Réinitialiser les réglages").clicked() {
-            link.send(&json!({"t": "reset"}));
+        let reset = ui.button("Réinitialiser les réglages").clicked();
+        for (key, value) in changes.into_inner() {
+            self.edit(&key, value);
+        }
+        if reset {
+            self.edits.clear();
+            self.link.send(&json!({"t": "reset"}));
         }
     }
 
-    fn preview(&mut self, ui: &mut egui::Ui, grid: bool) {
-        let frame = self.link.session.lock().unwrap().frame.take();
-        if let Some(frame) = frame {
+    fn preview(&mut self, ui: &mut egui::Ui, state: &Value) {
+        let grid = state["settings"]["grid"] == true;
+        // Converted here, not on the thread that decodes.
+        let newest = self.link.session.lock().unwrap().picture.take();
+        if let Some(frame) = newest.map(|picture| preview(&picture)) {
             let image =
-                egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+                egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.rgba);
             match &mut self.picture {
                 Some(picture) => picture.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -316,8 +365,16 @@ impl App {
             }
         }
         let click = ui.interact(rect, ui.scope_id().with("focus"), Sense::click());
+        // The wheel zooms.
+        let wheel = if click.hovered() { ui.input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
+        if wheel != 0.0 && state["settings"]["remoteAllowed"] != false {
+            let max = state["caps"]["zoomMax"].as_f64().unwrap_or(1.0);
+            let zoom = state["settings"]["zoom"].as_f64().unwrap_or(1.0);
+            let zoom = (zoom * (wheel as f64 * 0.003).exp()).clamp(1.0, max.max(1.0));
+            self.edit("zoom", json!(zoom));
+        }
         if let Some(at) = click
-            .on_hover_text("Cliquer pour faire la mise au point")
+            .on_hover_text("Cliquer pour faire la mise au point, molette pour zoomer")
             .interact_pointer_pos()
             && ui.input(|i| i.pointer.any_click())
         {
@@ -336,23 +393,22 @@ impl eframe::App for App {
         };
         let Some(via) = via else {
             self.picture = None;
+            self.edits.clear();
             egui::CentralPanel::default().show(ui, |ui| self.pairing(ui));
             return;
         };
+        for (key, edit) in &self.edits {
+            if let Some(value) = state.get_mut("settings").and_then(|s| s.get_mut(key)) {
+                *value = edit.value.clone();
+            }
+        }
         egui::Panel::right("controls")
             .exact_size(320.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui, via, &mut state));
             });
-        // Keep the edited values until the iPhone sends its next state.
-        {
-            let mut session = self.link.session.lock().unwrap();
-            if session.via.is_some() {
-                session.state = state.clone();
-            }
-        }
-        egui::CentralPanel::default()
-            .show(ui, |ui| self.preview(ui, state["settings"]["grid"] == true));
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui, &state));
+        self.flush(ui.ctx());
     }
 }
 
