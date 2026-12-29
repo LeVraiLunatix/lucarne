@@ -2,3 +2,4 @@ windows/target/
 ios/Lucarne.xcodeproj/
 ios/Info.plist
 ios/build/
+tools/__pycache__/

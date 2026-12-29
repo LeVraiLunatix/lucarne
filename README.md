@@ -6,6 +6,16 @@ L'iPhone comme webcam d'un PC Windows. Gratuit, en français.
 - `ios/` : appli iPhone en SwiftUI (iOS 26)
 - `PROTOCOL.md` : ce qu'ils se disent
 
+## Installer sur iPhone (AltStore)
+
+Ajouter cette source dans AltStore, puis installer Lucarne (iOS 26) :
+
+```
+https://github.com/LeVraiLunatix/lucarne/releases/latest/download/apps.json
+```
+
+Nouvelle version : `git tag v0.2.0` puis `git push origin v0.2.0`.
+
 ## Compiler et installer la caméra (Windows 11)
 
 ```powershell
