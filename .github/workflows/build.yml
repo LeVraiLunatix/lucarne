@@ -22,7 +22,10 @@ jobs:
           path: |
             windows/target/release/lucarne.exe
             windows/target/release/lucarne_vcam.dll
+            windows/target/release/lucarne_obs.dll
             windows/install-camera.ps1
+            windows/shortcuts.ps1
+            windows/lucarne.ico
           if-no-files-found: error
 
   ios:

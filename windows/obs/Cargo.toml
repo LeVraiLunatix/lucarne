@@ -1,0 +1,10 @@
+[package]
+name = "lucarne_obs"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+# It imports obs.dll, which a test program would not find.
+test = false
+doctest = false

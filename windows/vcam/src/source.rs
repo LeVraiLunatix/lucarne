@@ -448,7 +448,7 @@ fn source() -> Result<IMFMediaSourceEx> {
         for (width, height) in SIZES {
             for fps in RATES {
                 // Nothing here sends 4K at 120.
-                if width == SIZES[0].0 || fps <= 60 {
+                if width <= SIZES[0].0 || fps <= 60 {
                     kinds.push(Some(media_type(Format { width, height, fps })?));
                 }
             }

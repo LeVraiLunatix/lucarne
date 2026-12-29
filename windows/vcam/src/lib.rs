@@ -28,7 +28,7 @@ pub const FEED_PORT: u16 = if cfg!(test) { 47812 } else { 47802 };
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
 /// What apps may ask of the camera. The first size and rate are the default.
-pub const SIZES: [(usize, usize); 2] = [(WIDTH, HEIGHT), (3840, 2160)];
+pub const SIZES: [(usize, usize); 3] = [(WIDTH, HEIGHT), (3840, 2160), (1280, 720)];
 pub const RATES: [u32; 3] = [30, 60, 120];
 
 /// A black NV12 picture.

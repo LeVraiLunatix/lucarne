@@ -15,6 +15,13 @@ use serde_json::{Value, json};
 const YELLOW: Color32 = Color32::from_rgb(0xff, 0xd2, 0x3f);
 
 fn main() -> eframe::Result {
+    // Used by install-camera.ps1 -Remove.
+    if std::env::args().any(|a| a == "--remove-camera") {
+        std::process::exit(match camera::remove() {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])

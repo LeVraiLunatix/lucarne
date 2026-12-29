@@ -28,4 +28,6 @@ La liaison n'est pas chiffrée : en Wi-Fi, ne l'utiliser que sur un réseau de c
 
 La caméra virtuelle lit les images sur le port 47802 (boucle locale) : elle envoie d'abord la taille voulue (largeur puis hauteur, 4 octets chacune, petit-boutiste), puis reçoit des images NV12 à la suite.
 
+Le plugin OBS lit le même port avec la taille 0 × 0 : chaque image arrive alors à sa taille d’origine, précédée de sa largeur et de sa hauteur. 0 × 0 en réponse : plus d’iPhone.
+
 Les clés de `settings` sont les champs de `ios/Sources/Settings.swift`. L'iPhone fait foi : il borne les valeurs, refuse les réglages qui lui sont réservés, puis renvoie son état.

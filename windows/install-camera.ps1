@@ -23,15 +23,21 @@ if (-not $admin) {
 try {
     $folder = Join-Path $env:ProgramFiles 'Lucarne'
     $installed = Join-Path $folder 'lucarne_vcam.dll'
+    $plugin = Join-Path $env:ProgramData 'obs-studio\plugins\lucarne_obs'
     # Windows garde la DLL ouverte tant que son service caméra tourne (il redémarre à la demande).
     Stop-Service FrameServer, FrameServerMonitor -Force -ErrorAction SilentlyContinue
 
     if ($Remove) {
+        # D'abord la retirer de la liste des caméras, sinon elle y reste, cassée.
+        $app = Join-Path $PSScriptRoot 'lucarne.exe'
+        if (-not (Test-Path $app)) { $app = Join-Path $PSScriptRoot 'target\release\lucarne.exe' }
+        if (Test-Path $app) { Start-Process $app --remove-camera -Wait }
         if (Test-Path $installed) {
             $result = Start-Process regsvr32 -ArgumentList "/s /u `"$installed`"" -Wait -PassThru
             if ($result.ExitCode -ne 0) { throw "regsvr32 a échoué ($($result.ExitCode))" }
             Remove-Item $installed -Confirm:$false
         }
+        if (Test-Path $plugin) { Remove-Item $plugin -Recurse -Confirm:$false }
         return
     }
 
@@ -42,6 +48,14 @@ try {
     Copy-Item $source $installed -Force
     $result = Start-Process regsvr32 -ArgumentList "/s `"$installed`"" -Wait -PassThru
     if ($result.ExitCode -ne 0) { throw "regsvr32 a échoué ($($result.ExitCode))" }
+
+    # Le plugin OBS (source « Lucarne (iPhone) »). Fermer OBS pour le mettre à jour.
+    $obs = Join-Path $PSScriptRoot 'lucarne_obs.dll'
+    if (-not (Test-Path $obs)) { $obs = Join-Path $PSScriptRoot 'target\release\lucarne_obs.dll' }
+    if (Test-Path $obs) {
+        New-Item -ItemType Directory -Force (Join-Path $plugin 'bin\64bit') | Out-Null
+        Copy-Item $obs (Join-Path $plugin 'bin\64bit') -Force
+    }
 } catch {
     Write-Host $_ -ForegroundColor Red
     Read-Host 'Entrée pour fermer'

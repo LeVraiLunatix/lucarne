@@ -22,7 +22,8 @@ struct Shared {
 #[derive(Clone, Default)]
 pub struct Feed(Arc<Shared>);
 
-/// The size this reader wants. A camera library from before sizes existed says nothing.
+/// The size this reader wants; (0, 0) for the pictures as they are, each preceded by its size
+/// (the OBS plugin). A camera library from before sizes existed says nothing.
 fn wanted_size(stream: &mut TcpStream) -> (usize, usize) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let mut hello = [0; 8];
@@ -35,7 +36,7 @@ fn wanted_size(stream: &mut TcpStream) -> (usize, usize) {
         u32::from_le_bytes([e, f, g, h]) as usize,
     );
     // Any program on this PC can connect: only the sizes we offer.
-    if SIZES.contains(&size) { size } else { (WIDTH, HEIGHT) }
+    if size == (0, 0) || SIZES.contains(&size) { size } else { (WIDTH, HEIGHT) }
 }
 
 impl Feed {
@@ -47,6 +48,7 @@ impl Feed {
                 thread::spawn(move || {
                     let mut stream = stream;
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_nodelay(true);
                     let (width, height) = wanted_size(&mut stream);
                     let mut seen = 0;
                     loop {
@@ -64,6 +66,7 @@ impl Feed {
                         };
                         // Scaled here, so that a slow reader never holds back the decoder.
                         let bytes = match &picture {
+                            _ if width == 0 => native(picture.as_deref()),
                             Some(picture) => fit(picture, width, height),
                             None => black(width, height),
                         };
@@ -90,6 +93,19 @@ impl Feed {
     pub fn clear(&self) {
         self.publish(None);
     }
+}
+
+/// Width, height, then the picture without the decoder's padding; zeroes without an iPhone.
+fn native(picture: Option<&Picture>) -> Vec<u8> {
+    let Some(picture) = picture else {
+        return vec![0; 8];
+    };
+    let (width, height) = (picture.width & !1, picture.height & !1);
+    let mut out = Vec::with_capacity(8 + width * height * 3 / 2);
+    out.extend((width as u32).to_le_bytes());
+    out.extend((height as u32).to_le_bytes());
+    out.extend(fit(picture, width, height));
+    out
 }
 
 /// Fits the picture into a `width` x `height` NV12 frame, with black bars if needed.
@@ -133,14 +149,15 @@ fn fit(source: &Picture, width: usize, height: usize) -> Vec<u8> {
     out
 }
 
-/// Shows "Lucarne" in other apps' camera list for as long as the returned object lives.
+/// Adds "Lucarne" to other apps' camera list. It stays there when the app closes: an app
+/// whose camera disappears (OBS) stays frozen even after it comes back.
 fn create() -> windows::core::Result<IMFVirtualCamera> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let camera = MFCreateVirtualCamera(
             MFVirtualCameraType_SoftwareCameraSource,
-            MFVirtualCameraLifetime_Session,
+            MFVirtualCameraLifetime_System,
             MFVirtualCameraAccess_CurrentUser,
             w!("Lucarne"),
             &HSTRING::from(CLSID_TEXT),
@@ -149,6 +166,11 @@ fn create() -> windows::core::Result<IMFVirtualCamera> {
         camera.Start(None)?;
         Ok(camera)
     }
+}
+
+/// Takes "Lucarne" out of the camera list, when uninstalling.
+pub fn remove() -> windows::core::Result<()> {
+    unsafe { create()?.Remove() }
 }
 
 /// Starts the feed now and the camera in the background: Windows can take seconds, and the
@@ -180,6 +202,31 @@ mod tests {
     fn grey(width: usize, height: usize, rows: usize) -> Picture {
         let data = vec![100; width * rows * 3 / 2];
         Picture { width, height, stride: width, rows, data }
+    }
+
+    #[test]
+    fn the_obs_plugin_gets_pictures_at_their_own_size() {
+        let feed = Feed::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        feed.serve(listener);
+        let mut plugin = TcpStream::connect(address).unwrap();
+        plugin.write_all(&[0; 8]).unwrap();
+        // 8 padding lines, as the decoder gives for 1080p.
+        feed.push(Arc::new(grey(1280, 720, 728)));
+        loop {
+            let mut head = [0; 8];
+            plugin.read_exact(&mut head).unwrap();
+            if head == [0; 8] {
+                continue; // sent before the picture arrived
+            }
+            assert_eq!(head[..4], 1280u32.to_le_bytes());
+            assert_eq!(head[4..], 720u32.to_le_bytes());
+            let mut picture = vec![0; 1280 * 720 * 3 / 2];
+            plugin.read_exact(&mut picture).unwrap();
+            assert!(picture.iter().all(|&byte| byte == 100));
+            break;
+        }
     }
 
     #[test]
