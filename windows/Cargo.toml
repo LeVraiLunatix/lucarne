@@ -1,0 +1,27 @@
+[package]
+name = "lucarne"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lucarne-vcam = { path = "vcam" }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+openh264 = "0.9.10"
+plist = "1.11.0"
+qrcode = { version = "0.15.0", default-features = false }
+serde_json = "1.0.157"
+windows = { version = "0.101.0", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# The video decoder is unusable without optimisations, even in debug builds.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+[profile.dev.package.openh264]
+opt-level = 3
+
+[workspace]
+members = ["vcam"]

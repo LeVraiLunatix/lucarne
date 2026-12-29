@@ -1,0 +1,30 @@
+name: Lucarne
+options:
+  bundleIdPrefix: com.lvnatixx
+  developmentLanguage: fr
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  Lucarne:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Lucarne
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Lucarne envoie l’image de la caméra à ton PC.
+        NSLocalNetworkUsageDescription: Lucarne se connecte à ton PC sur le réseau local.
+    settings:
+      base:
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"

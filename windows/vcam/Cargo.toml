@@ -1,0 +1,20 @@
+[package]
+name = "lucarne-vcam"
+version = "0.1.0"
+edition = "2024"
+
+# The DLL Windows loads for the virtual camera; the app uses the same constants.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
+] }
+windows-core = "0.101.0"

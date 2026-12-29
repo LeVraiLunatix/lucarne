@@ -1,0 +1,48 @@
+name: Lucarne
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - working-directory: windows
+        run: |
+          cargo test --release --workspace -- --skip pictures_from_the_app
+          cargo build --release --workspace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Lucarne-windows
+          path: |
+            windows/target/release/lucarne.exe
+            windows/target/release/lucarne_vcam.dll
+            windows/install-camera.ps1
+          if-no-files-found: error
+
+  ios:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install xcodegen
+      - name: Build without signing
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild -project Lucarne.xcodeproj -scheme Lucarne -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package the IPA
+        run: |
+          mkdir Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/Lucarne.app Payload/
+          zip -qry Lucarne.ipa Payload
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Lucarne-ipa
+          path: Lucarne.ipa
+          if-no-files-found: error
